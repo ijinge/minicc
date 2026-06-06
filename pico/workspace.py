@@ -1,6 +1,6 @@
 """工作区快照工具。
 
-这个模块负责在 agent 按需读文件之前，先给它一份便宜的“仓库第一印象”。
+这个模块负责在 agent 按需读文件之前，先给它一份便宜的"仓库第一印象"。
 这份快照刻意保持小而稳定：主要包含 Git 事实和少量白名单项目文档。
 """
 
@@ -10,6 +10,8 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .repo_map import RepoMap
 
 MAX_TOOL_OUTPUT = 4000
 MAX_HISTORY = 12000
@@ -42,7 +44,7 @@ def middle(text, limit):
 
 
 class WorkspaceContext:
-    def __init__(self, cwd, repo_root, branch, default_branch, status, recent_commits, project_docs):
+    def __init__(self, cwd, repo_root, branch, default_branch, status, recent_commits, project_docs, repo_map_text=""):
         self.cwd = cwd
         self.repo_root = repo_root
         self.branch = branch
@@ -50,6 +52,7 @@ class WorkspaceContext:
         self.status = status
         self.recent_commits = recent_commits
         self.project_docs = project_docs
+        self.repo_map_text = repo_map_text
 
     @classmethod
     def build(cls, cwd, repo_root_override=None):
@@ -87,6 +90,15 @@ class WorkspaceContext:
                     continue
                 docs[key] = clip(path.read_text(encoding="utf-8", errors="replace"), 1200)
 
+        # 构建 RepoMap 代码引用图摘要
+        repo_map_text = ""
+        try:
+            repo_map = RepoMap(repo_root)
+            repo_map.build()
+            repo_map_text = repo_map.render_summary()
+        except Exception:
+            repo_map_text = ""
+
         return cls(
             cwd=str(cwd),
             repo_root=str(repo_root),
@@ -97,12 +109,14 @@ class WorkspaceContext:
             status=clip(git(["status", "--short"], "clean") or "clean", 1500),
             recent_commits=[line for line in git(["log", "--oneline", "-5"]).splitlines() if line],
             project_docs=docs,
+            repo_map_text=repo_map_text,
         )
 
     def text(self):
         # 这段文本会被塞进 prompt prefix，作为相对稳定的基线上下文。
         commits = "\n".join(f"- {line}" for line in self.recent_commits) or "- none"
         docs = "\n".join(f"- {path}\n{snippet}" for path, snippet in self.project_docs.items()) or "- none"
+        repo_map_section = f"\n\n{self.repo_map_text}" if self.repo_map_text else ""
         return textwrap.dedent(
             f"""\
             Workspace:
@@ -116,6 +130,7 @@ class WorkspaceContext:
             {commits}
             - project_docs:
             {docs}
+            {repo_map_section}
             """
         ).strip()
 
@@ -130,5 +145,6 @@ class WorkspaceContext:
             "status": self.status,
             "recent_commits": list(self.recent_commits),
             "project_docs": dict(self.project_docs),
+            "repo_map_text": self.repo_map_text,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
