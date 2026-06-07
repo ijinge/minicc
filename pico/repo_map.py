@@ -1,8 +1,8 @@
 """RepoMap: 基于代码引用图的工作区摘要生成器。
 
-设计参考 Aider 的 RepoMap，但使用纯 Python 实现（无需 tree-sitter）：
-- 通过正则/文本分析提取文件间的引用关系
-- 构建有向图并使用 PageRank 计算文件重要性
+设计参考 Aider 的 RepoMap：
+- 基于 tree-sitter 解析文件 AST（fallback 到文本分析）
+- 构建文件间引用有向图并使用 PageRank 计算文件重要性
 - 多级缓存（内存 + 磁盘）和增量更新机制
 - 为 Code Agent 提供高价值的工作区摘要上下文
 """
@@ -17,6 +17,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
+
+from . import ast_parser
 
 # 支持的代码文件扩展名
 CODE_EXTENSIONS = {
@@ -34,7 +36,7 @@ IGNORED_PATHS = {
     ".egg-info", ".tox", ".mypy_cache",
 }
 
-# 从代码中提取引用的正则模式
+# 从代码中提取引用的正则模式（tree-sitter 不可用时 fallback）
 IMPORT_PATTERNS = {
     ".py": [
         r"^\s*import\s+([\w.]+)",
@@ -75,7 +77,7 @@ IMPORT_PATTERNS = {
     ],
 }
 
-# 从代码中提取定义的正则模式
+# 从代码中提取定义的正则模式（tree-sitter 不可用时 fallback）
 DEFINITION_PATTERNS = {
     ".py": [
         r"^\s*(?:async\s+)?def\s+(\w+)",
@@ -126,7 +128,7 @@ class FileNode:
 @dataclass
 class RepoMapState:
     """RepoMap 的完整状态，可序列化到磁盘。"""
-    version: str = "1.0"
+    version: str = "2.0"
     workspace_root: str = ""
     file_nodes: Dict[str, dict] = field(default_factory=dict)
     graph_edges: List[Tuple[str, str]] = field(default_factory=list)
@@ -148,7 +150,7 @@ class RepoMapState:
     @classmethod
     def from_dict(cls, data: dict) -> "RepoMapState":
         return cls(
-            version=data.get("version", "1.0"),
+            version=data.get("version", "2.0"),
             workspace_root=data.get("workspace_root", ""),
             file_nodes=data.get("file_nodes", {}),
             graph_edges=[tuple(e) for e in data.get("graph_edges", [])],
@@ -163,7 +165,7 @@ class RepoMap:
 
     核心流程：
     1. 扫描工作区中的代码文件
-    2. 提取每个文件的 import/definition
+    2. 使用 tree-sitter AST 提取每个文件的 import/definition/call
     3. 构建文件间引用有向图
     4. 使用 PageRank 计算文件重要性
     5. 生成按重要性排序的摘要文本
@@ -174,7 +176,7 @@ class RepoMap:
     - 增量更新：只重新分析修改过的文件
     """
 
-    CACHE_VERSION = "1.0"
+    CACHE_VERSION = "2.0"
     PAGERANK_DAMPING = 0.85
     PAGERANK_ITERATIONS = 20
     PAGERANK_CONVERGENCE = 1e-6
@@ -185,6 +187,7 @@ class RepoMap:
         self._cache_path = self.workspace_root / ".pico" / "repo_map_cache.json"
         self._state: RepoMapState | None = None
         self._file_nodes: Dict[str, FileNode] = {}
+        self._use_ast = ast_parser.is_available()
 
     def _file_fingerprint(self, path: Path) -> str:
         """计算文件指纹，用于增量更新判断。"""
@@ -196,7 +199,6 @@ class RepoMap:
         """判断是否为支持的代码文件。"""
         if path.suffix.lower() not in CODE_EXTENSIONS:
             return False
-        # 检查是否在忽略路径中
         for part in path.parts:
             if part in IGNORED_PATHS:
                 return False
@@ -206,7 +208,6 @@ class RepoMap:
         """收集工作区中所有代码文件。"""
         files = []
         for root, dirs, filenames in os.walk(self.workspace_root):
-            # 过滤掉忽略的目录
             dirs[:] = [d for d in dirs if d not in IGNORED_PATHS]
             for filename in filenames:
                 path = Path(root) / filename
@@ -214,8 +215,8 @@ class RepoMap:
                     files.append(path)
         return files
 
-    def _extract_imports(self, content: str, ext: str) -> List[str]:
-        """从代码内容中提取 import 引用。"""
+    def _extract_imports_fallback(self, content: str, ext: str) -> List[str]:
+        """正则 fallback：从代码内容中提取 import 引用。"""
         patterns = IMPORT_PATTERNS.get(ext, [])
         imports = set()
         for pattern in patterns:
@@ -225,8 +226,8 @@ class RepoMap:
                     imports.add(imp)
         return sorted(imports)
 
-    def _extract_definitions(self, content: str, ext: str) -> List[str]:
-        """从代码内容中提取 top-level 定义。"""
+    def _extract_definitions_fallback(self, content: str, ext: str) -> List[str]:
+        """正则 fallback：从代码内容中提取 top-level 定义。"""
         patterns = DEFINITION_PATTERNS.get(ext, [])
         defs = set()
         for pattern in patterns:
@@ -236,12 +237,49 @@ class RepoMap:
                     defs.add(d)
         return sorted(defs)
 
+    def _extract_with_ast(self, path: Path) -> Tuple[List[str], List[str]]:
+        """使用 tree-sitter AST 提取 import 和 definition。
+
+        Returns:
+            (imports, definitions)
+        """
+        summary = ast_parser.parse_file(path)
+        if summary is None:
+            return [], []
+
+        imports = []
+        for sym in summary.imports:
+            if sym.source:
+                imports.append(sym.source)
+            else:
+                imports.append(sym.name)
+
+        definitions = [sym.name for sym in summary.definitions]
+        return imports, definitions
+
+    def _extract_file_info(self, path: Path) -> Tuple[List[str], List[str]]:
+        """提取文件信息，优先使用 AST，fallback 到正则。"""
+        ext = path.suffix.lower()
+
+        if self._use_ast and ext in ast_parser.supported_extensions():
+            imports, definitions = self._extract_with_ast(path)
+            if imports or definitions:
+                return imports, definitions
+
+        # Fallback 到正则
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+            imports = self._extract_imports_fallback(content, ext)
+            definitions = self._extract_definitions_fallback(content, ext)
+            return imports, definitions
+        except Exception:
+            return [], []
+
     def _resolve_import_to_file(self, imp: str, source_file: Path, all_files: Dict[str, Path]) -> str | None:
         """将 import 路径解析为工作区内的文件路径。"""
-        # 相对路径导入（如 ./foo 或 ../bar）
+        # 相对路径导入
         if imp.startswith("./") or imp.startswith("../"):
             resolved = (source_file.parent / imp).resolve()
-            # 尝试添加扩展名
             for ext in CODE_EXTENSIONS:
                 if resolved.suffix == ext:
                     candidate = resolved
@@ -250,7 +288,6 @@ class RepoMap:
                 rel = str(candidate.relative_to(self.workspace_root)).replace("\\", "/")
                 if rel in all_files:
                     return rel
-            # 尝试 index 文件
             for ext in CODE_EXTENSIONS:
                 candidate = resolved / f"index{ext}"
                 rel = str(candidate.relative_to(self.workspace_root)).replace("\\", "/")
@@ -258,18 +295,15 @@ class RepoMap:
                     return rel
             return None
 
-        # Python 风格的模块导入
+        # Python 风格
         if source_file.suffix == ".py":
             parts = imp.split(".")
-            # 尝试从 workspace root 解析
             for i in range(len(parts), 0, -1):
                 candidate_path = "/".join(parts[:i])
-                # 尝试作为文件
                 for ext in (".py", ".pyi"):
                     rel = candidate_path + ext
                     if rel in all_files:
                         return rel
-                # 尝试作为包
                 rel = candidate_path + "/__init__.py"
                 if rel in all_files:
                     return rel
@@ -285,7 +319,6 @@ class RepoMap:
 
         # Go 风格
         if source_file.suffix == ".go":
-            # 简单处理：假设 import 路径的最后一部分是包名
             parts = imp.split("/")
             pkg_name = parts[-1] if parts else imp
             for rel, path in all_files.items():
@@ -293,7 +326,7 @@ class RepoMap:
                     return rel
             return None
 
-        # 简单名称匹配（fallback）
+        # 简单名称匹配 fallback
         imp_name = imp.split("/")[-1].split(".")[0]
         for rel, path in all_files.items():
             if path.stem == imp_name:
@@ -307,15 +340,14 @@ class RepoMap:
 
         for rel_path, path in all_files.items():
             try:
-                content = path.read_text(encoding="utf-8", errors="replace")
-                ext = path.suffix.lower()
+                imports, definitions = self._extract_file_info(path)
                 node = FileNode(
                     path=rel_path,
                     abs_path=str(path),
                     mtime=path.stat().st_mtime,
                     size=path.stat().st_size,
-                    imports=self._extract_imports(content, ext),
-                    definitions=self._extract_definitions(content, ext),
+                    imports=imports,
+                    definitions=definitions,
                 )
                 nodes[rel_path] = node
             except Exception:
@@ -355,7 +387,6 @@ class RepoMap:
         scores = {node: 1.0 / n for node in nodes}
         damping = self.PAGERANK_DAMPING
 
-        # 构建反向图和出度
         in_edges = {node: [] for node in nodes}
         out_degree = {node: 0 for node in nodes}
         for src, targets in graph.items():
@@ -373,13 +404,11 @@ class RepoMap:
                         rank += damping * scores[src] / out_degree[src]
                 new_scores[node] = rank
 
-            # 检查收敛
             diff = sum(abs(new_scores[node] - scores[node]) for node in nodes)
             scores = new_scores
             if diff < self.PAGERANK_CONVERGENCE:
                 break
 
-        # 归一化
         max_score = max(scores.values()) if scores else 1.0
         if max_score > 0:
             scores = {k: v / max_score for k, v in scores.items()}
@@ -415,15 +444,11 @@ class RepoMap:
         Returns:
             最新的 RepoMapState
         """
-        # 尝试加载缓存
         cached_state = None if force_full else self._load_cache()
-
-        # 收集当前所有代码文件
         files = self._collect_code_files()
         current_files = {str(f.relative_to(self.workspace_root)).replace("\\", "/"): f for f in files}
 
         if cached_state is None:
-            # 全量重建
             nodes = self._build_file_nodes(files)
             graph = self._build_graph(nodes)
             scores = self._pagerank(graph)
@@ -444,11 +469,9 @@ class RepoMap:
                 built_at=time.time(),
             )
             self._state = state
-            self._file_nodes = nodes
             self._save_cache(state)
             return state
 
-        # 增量更新：找出新增、删除、修改的文件
         cached_nodes = cached_state.file_nodes
         cached_fingerprints = cached_state.file_fingerprints
 
@@ -456,43 +479,27 @@ class RepoMap:
         new_fingerprints = dict(cached_fingerprints)
         changed = False
 
-        # 检查新增和修改
         for rel_path, path in current_files.items():
             fp = self._file_fingerprint(path)
             if cached_fingerprints.get(rel_path) != fp:
-                # 文件新增或修改，重新解析
-                try:
-                    content = path.read_text(encoding="utf-8", errors="replace")
-                    ext = path.suffix.lower()
-                    node = FileNode(
-                        path=rel_path,
-                        abs_path=str(path),
-                        mtime=path.stat().st_mtime,
-                        size=path.stat().st_size,
-                        imports=self._extract_imports(content, ext),
-                        definitions=self._extract_definitions(content, ext),
-                    )
-                    new_nodes[rel_path] = {
-                        "path": node.path,
-                        "mtime": node.mtime,
-                        "size": node.size,
-                        "imports": node.imports,
-                        "definitions": node.definitions,
-                        "references": [],
-                    }
-                    new_fingerprints[rel_path] = fp
-                    changed = True
-                except Exception:
-                    continue
+                imports, definitions = self._extract_file_info(path)
+                new_nodes[rel_path] = {
+                    "path": rel_path,
+                    "mtime": path.stat().st_mtime,
+                    "size": path.stat().st_size,
+                    "imports": imports,
+                    "definitions": definitions,
+                    "references": [],
+                }
+                new_fingerprints[rel_path] = fp
+                changed = True
 
-        # 检查删除
         for rel_path in list(new_nodes.keys()):
             if rel_path not in current_files:
                 del new_nodes[rel_path]
                 del new_fingerprints[rel_path]
                 changed = True
 
-        # 重新构建引用关系
         all_files = current_files
         for rel_path, node_data in new_nodes.items():
             source_file = all_files.get(rel_path)
@@ -505,7 +512,6 @@ class RepoMap:
                     refs.append(target)
             node_data["references"] = refs
 
-        # 重建图和 PageRank
         graph = {rel: node.get("references", []) for rel, node in new_nodes.items()}
         scores = self._pagerank(graph)
 
@@ -518,7 +524,6 @@ class RepoMap:
             built_at=time.time(),
         )
         self._state = state
-        self._file_nodes = {}
         self._save_cache(state)
         return state
 
@@ -544,7 +549,6 @@ class RepoMap:
         if not scores:
             return "RepoMap: (no code files found)"
 
-        # 按 PageRank 分数排序
         sorted_files = sorted(scores.items(), key=lambda x: x[1], reverse=True)
 
         lines = ["RepoMap (key files by importance):"]
