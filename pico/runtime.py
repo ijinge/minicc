@@ -19,6 +19,7 @@ from . import memory as memorylib
 from .context_manager import ContextManager
 from .run_store import RunStore
 from .task_state import TaskState
+from .tool_executor import ToolExecutorPool, ToolCall, ToolResult, ToolStatus
 from . import tools as toolkit
 from .workspace import IGNORED_PATH_NAMES, MAX_HISTORY, WorkspaceContext, clip, now
 
@@ -135,6 +136,9 @@ class Pico:
         self.prefix_state = self.build_prefix()
         self.prefix = self.prefix_state.text
         self.context_manager = ContextManager(self)
+        # 初始化工具执行器池（支持并发执行无依赖的工具）
+        self.tool_executor = ToolExecutorPool(max_workers=8, enable_parallel=True)
+        self._register_tools_to_pool()
         self.resume_state = self.evaluate_resume_state()
         self.session_path = self.session_store.save(self.session)
         self.current_task_state = None
@@ -305,6 +309,65 @@ class Pico:
 
     def build_tools(self):
         return toolkit.build_tool_registry(self)
+
+    def _register_tools_to_pool(self):
+        """将所有工具注册到执行器池"""
+        for name, tool in self.tools.items():
+            # 注册原始函数（带护栏的 run_tool）
+            self.tool_executor.register(name, lambda args, n=name: self._pooled_run_tool(n, args))
+        # 预分析依赖
+        self.tool_executor.analyze_dependencies([])
+
+    def _pooled_run_tool(self, name: str, args: dict) -> str:
+        """在执行器池中运行工具的包装方法（保留护栏逻辑）"""
+        return self.run_tool(name, args)
+
+    def run_tools_parallel(self, tool_calls: list[ToolCall]) -> list[ToolResult]:
+        """
+        并行执行多个工具调用
+
+        支持：
+        - 自动分析工具间的依赖关系（通过参数引用 $1, $2 等）
+        - DAG 拓扑排序决定执行顺序
+        - 无依赖的工具并发执行
+        - 有依赖的工具按序执行
+
+        Args:
+            tool_calls: 工具调用列表
+
+        Returns:
+            按原始顺序排列的执行结果
+        """
+        if not tool_calls:
+            return []
+
+        # 确保所有工具都已注册
+        for call in tool_calls:
+            if call.tool_name not in self.tool_executor._tools:
+                # 动态注册缺失的工具
+                if call.tool_name in self.tools:
+                    self.tool_executor.register(
+                        call.tool_name,
+                        lambda args, n=call.tool_name: self._pooled_run_tool(n, args)
+                    )
+
+        # 执行（包含依赖分析、拓扑排序、并发执行）
+        results = self.tool_executor.execute(tool_calls)
+
+        # 格式化结果为字符串（保持与 run_tool 一致的接口）
+        formatted_results = []
+        for r in results:
+            if r.status == ToolStatus.COMPLETED:
+                formatted_results.append(r.output)
+            elif r.status == ToolStatus.SKIPPED:
+                formatted_results.append(f"error: skipped due to failed dependency: {r.error}")
+            elif r.status == ToolStatus.FAILED:
+                formatted_results.append(f"error: {r.error}")
+            elif r.status == ToolStatus.RUNNING:
+                formatted_results.append("error: tool execution interrupted")
+            else:
+                formatted_results.append("error: unknown tool status")
+        return formatted_results
 
     def tool_signature(self):
         payload = []
