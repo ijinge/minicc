@@ -1,13 +1,10 @@
 """Plan 模式：结构化任务规划、Drift 检测与再规划机制
 
-设计参考：
-- AI Agent Plan Drift 检测与再规划触发
-- LangChain Deep Agents TODO 模式
-
 核心概念：
 1. Plan = 一组带状态的 TODO 步骤
 2. Drift = 计划与现实的不一致信号
 3. Replanning = 根据 Drift 信号调整计划
+4. Observability = 全链路可观测（事件、指标、回调）
 """
 
 from __future__ import annotations
@@ -18,7 +15,102 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+
+# ──────────────────────────────────────────────
+# 可观测性：事件系统
+# ──────────────────────────────────────────────
+
+class PlanEventType(str, Enum):
+    """计划事件类型"""
+    # 计划生命周期
+    PLAN_CREATED = "plan_created"
+    PLAN_UPDATED = "plan_updated"
+    PLAN_VERSION_CREATED = "plan_version_created"
+    # 步骤生命周期
+    STEP_STARTED = "step_started"
+    STEP_COMPLETED = "step_completed"
+    STEP_FAILED = "step_failed"
+    STEP_SKIPPED = "step_skipped"
+    # Drift 相关
+    DRIFT_DETECTED = "drift_detected"
+    DRIFT_THRESHOLD_REACHED = "drift_threshold_reached"
+    DRIFT_IGNORED = "drift_ignored"
+    REPLANNING_REQUESTED = "replanning_requested"
+    REPLANNING_EXECUTED = "replanning_executed"
+    REPLANNING_LOOP_DETECTED = "replanning_loop_detected"
+    # 指标快照
+    METRICS_SNAPSHOT = "metrics_snapshot"
+
+
+@dataclass
+class PlanEvent:
+    """计划事件（结构化记录）"""
+    event_type: PlanEventType
+    timestamp: float = field(default_factory=time.time)
+    run_id: str = ""
+    plan_version: int = 0
+    step_id: str = ""
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_type": self.event_type.value,
+            "timestamp": self.timestamp,
+            "run_id": self.run_id,
+            "plan_version": self.plan_version,
+            "step_id": self.step_id,
+            "data": self.data,
+        }
+
+
+class PlanMetrics:
+    """计划指标（用于监控和调试）"""
+
+    def __init__(self):
+        self.plan_created_count = 0
+        self.plan_version_count = 0
+        self.steps_completed = 0
+        self.steps_failed = 0
+        self.steps_skipped = 0
+        self.drift_signals_total = 0
+        self.drift_hard_count = 0
+        self.drift_medium_count = 0
+        self.drift_soft_count = 0
+        self.replanning_total = 0
+        self.replanning_partial = 0
+        self.replanning_full = 0
+        self.replanning_loop_count = 0
+        self.drift_ignored_count = 0
+        self.total_execution_time_ms = 0.0
+        self.step_times: dict[str, float] = {}  # step_id -> duration_ms
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "plan_created_count": self.plan_created_count,
+            "plan_version_count": self.plan_version_count,
+            "steps_completed": self.steps_completed,
+            "steps_failed": self.steps_failed,
+            "steps_skipped": self.steps_skipped,
+            "step_success_rate": round(
+                self.steps_completed / max(1, self.steps_completed + self.steps_failed) * 100, 1
+            ),
+            "drift_signals_total": self.drift_signals_total,
+            "drift_hard_count": self.drift_hard_count,
+            "drift_medium_count": self.drift_medium_count,
+            "drift_soft_count": self.drift_soft_count,
+            "replanning_total": self.replanning_total,
+            "replanning_partial": self.replanning_partial,
+            "replanning_full": self.replanning_full,
+            "replanning_loop_count": self.replanning_loop_count,
+            "drift_ignored_count": self.drift_ignored_count,
+            "replan_rate": round(
+                self.replanning_total / max(1, self.plan_version_count) * 100, 1
+            ),
+            "total_execution_time_ms": round(self.total_execution_time_ms, 2),
+            "step_times": dict(self.step_times),
+        }
 
 
 # ──────────────────────────────────────────────
@@ -192,6 +284,7 @@ class PlanManager:
     3. 检测 Drift 信号
     4. 触发再规划
     5. 持久化到磁盘
+    6. 全链路可观测（事件、指标、回调）
     """
 
     def __init__(self, workspace_root: str | Path | None = None):
@@ -200,11 +293,44 @@ class PlanManager:
         self._plan_history: list[PlanVersion] = []
         self._drift_signals: list[DriftSignal] = []
         self._replanning_requests: list[ReplanningRequest] = []
-        self._soft_signal_counts: dict[str, int] = {}  # 软触发信号累计计数
-        self._replanning_loop_count = 0  # 连续重规划次数（防 loop）
+        self._soft_signal_counts: dict[str, int] = {}
+        self._replanning_loop_count = 0
         self._last_replanning_time = 0.0
 
+        # ── 可观测性 ──
+        self.metrics = PlanMetrics()
+        self._events: list[PlanEvent] = []
+        self._callbacks: list[Callable[[PlanEvent], None]] = []
+        self._step_start_times: dict[str, float] = {}
+
     # ── 计划创建与更新 ──
+
+    def _emit(self, event_type: PlanEventType, **kwargs) -> PlanEvent:
+        """发射事件并通知所有回调"""
+        event = PlanEvent(
+            event_type=event_type,
+            run_id=kwargs.pop("run_id", ""),
+            plan_version=kwargs.pop("plan_version", self._current_plan.version if self._current_plan else 0),
+            step_id=kwargs.pop("step_id", ""),
+            data=kwargs,
+        )
+        self._events.append(event)
+        for cb in self._callbacks:
+            try:
+                cb(event)
+            except Exception:
+                pass
+        return event
+
+    def on_event(self, callback: Callable[[PlanEvent], None]) -> None:
+        """注册事件回调函数"""
+        self._callbacks.append(callback)
+
+    def get_events(self, event_type: PlanEventType | None = None) -> list[PlanEvent]:
+        """获取事件历史（可按类型过滤）"""
+        if event_type:
+            return [e for e in self._events if e.event_type == event_type]
+        return list(self._events)
 
     def create_plan(
         self,
@@ -238,6 +364,17 @@ class PlanManager:
         self._current_plan = plan
         self._plan_history.append(plan)
         self._save_plan()
+
+        # 可观测性
+        self.metrics.plan_created_count += 1
+        self.metrics.plan_version_count += 1
+        self._emit(
+            PlanEventType.PLAN_CREATED,
+            plan_version=version,
+            step_count=len(plan_steps),
+            reason=reason,
+            supersedes=supersedes,
+        )
         return plan
 
     def update_step_status(
@@ -254,6 +391,7 @@ class PlanManager:
 
         for step in self._current_plan.steps:
             if step.id == step_id:
+                old_status = step.status
                 step.status = status
                 step.updated_at = time.time()
                 if result_summary:
@@ -263,6 +401,43 @@ class PlanManager:
                 if error:
                     step.error = error
                 self._save_plan()
+
+                # 可观测性
+                if old_status == PlanStepStatus.IN_PROGRESS:
+                    start = self._step_start_times.pop(step_id, None)
+                    if start:
+                        duration = (time.time() - start) * 1000
+                        self.metrics.total_execution_time_ms += duration
+                        self.metrics.step_times[step_id] = round(duration, 2)
+
+                if status == PlanStepStatus.IN_PROGRESS:
+                    self._step_start_times[step_id] = time.time()
+                    self._emit(PlanEventType.STEP_STARTED, step_id=step_id, step_title=step.title)
+                elif status == PlanStepStatus.COMPLETED:
+                    self.metrics.steps_completed += 1
+                    self._emit(
+                        PlanEventType.STEP_COMPLETED,
+                        step_id=step_id,
+                        step_title=step.title,
+                        result_summary=result_summary,
+                        artifacts=artifacts or [],
+                    )
+                elif status == PlanStepStatus.FAILED:
+                    self.metrics.steps_failed += 1
+                    self._emit(
+                        PlanEventType.STEP_FAILED,
+                        step_id=step_id,
+                        step_title=step.title,
+                        error=error,
+                    )
+                elif status == PlanStepStatus.SKIPPED:
+                    self.metrics.steps_skipped += 1
+                    self._emit(
+                        PlanEventType.STEP_SKIPPED,
+                        step_id=step_id,
+                        step_title=step.title,
+                    )
+
                 return step
         return None
 
@@ -299,6 +474,46 @@ class PlanManager:
             return "No active plan."
 
         lines = [f"Plan (v{self._current_plan.version}): {self._current_plan.reason}"]
+
+        # ── 注入 DriftSignal 信息（让 LLM 知道需要重规划）──
+        replan_req = self.should_replan()
+        if replan_req:
+            severity_icon = {
+                "hard": "🔴",
+                "medium": "🟡",
+                "soft": "🟢",
+            }.get(replan_req.signal_strength, "⚪")
+
+            scope_desc = {
+                ReplanningScope.FULL: "FULL (整链重做)",
+                ReplanningScope.PARTIAL: "PARTIAL (局部替换)",
+                ReplanningScope.NONE: "NONE",
+            }.get(replan_req.scope, replan_req.scope)
+
+            lines.append(
+                f"  {severity_icon} DRIFT DETECTED: {replan_req.signal_strength.upper()} — "
+                f"trigger: {replan_req.trigger}, scope: {scope_desc}"
+            )
+            lines.append(
+                f"  ⚠️  You MUST call 'write_plan' to create a new plan version."
+            )
+        # ── 注入 loop 保护警告 ──
+        if self._replanning_loop_count > 0:
+            lines.append(
+                f"  ⚠️  Replan loop detected ({self._replanning_loop_count}x in 30s), "
+                f"replanning may be blocked."
+            )
+        # ── 注入软信号累计信息 ──
+        if self._soft_signal_counts:
+            pending = [
+                f"{k}: {v}x"
+                for k, v in self._soft_signal_counts.items()
+            ]
+            if pending:
+                lines.append(f"  📊 Pending soft signals (not yet at threshold): {', '.join(pending)}")
+
+        lines.append("")  # 空行分隔
+
         for i, step in enumerate(self._current_plan.steps, 1):
             status_icon = {
                 PlanStepStatus.PENDING: "○",
@@ -314,6 +529,9 @@ class PlanManager:
                 lines.append(f"     → {step.result_summary}")
             if step.error:
                 lines.append(f"     ✗ {step.error}")
+            # 如果是受影响的步骤，标记
+            if replan_req and step.id in replan_req.affected_steps:
+                lines.append(f"     ← affected by drift")
         return "\n".join(lines)
 
     # ── Drift 检测 ──
@@ -341,6 +559,23 @@ class PlanManager:
         )
         self._drift_signals.append(signal)
 
+        # 可观测性
+        self.metrics.drift_signals_total += 1
+        if severity == DriftSeverity.HARD:
+            self.metrics.drift_hard_count += 1
+        elif severity == DriftSeverity.MEDIUM:
+            self.metrics.drift_medium_count += 1
+        elif severity == DriftSeverity.SOFT:
+            self.metrics.drift_soft_count += 1
+
+        self._emit(
+            PlanEventType.DRIFT_DETECTED,
+            severity=severity.value,
+            trigger=trigger,
+            description=description,
+            affected_steps=affected_steps or [],
+        )
+
         # 软/中信号累计
         if severity in (DriftSeverity.SOFT, DriftSeverity.MEDIUM):
             key = f"{severity.value}:{trigger}"
@@ -349,10 +584,30 @@ class PlanManager:
 
             threshold = 3 if severity == DriftSeverity.SOFT else 2
             if count < threshold:
-                return None  # 未达到阈值，不触发
+                # 未达到阈值，记录为忽略
+                self.metrics.drift_ignored_count += 1
+                self._emit(
+                    PlanEventType.DRIFT_IGNORED,
+                    severity=severity.value,
+                    trigger=trigger,
+                    count=count,
+                    threshold=threshold,
+                )
+                return None
+
+            # 达到阈值
+            self._emit(
+                PlanEventType.DRIFT_THRESHOLD_REACHED,
+                severity=severity.value,
+                trigger=trigger,
+                count=count,
+                threshold=threshold,
+            )
 
         # 检查 replan loop 保护
         if self._is_replanning_loop():
+            self.metrics.replanning_loop_count += 1
+            self._emit(PlanEventType.REPLANNING_LOOP_DETECTED, loop_count=self._replanning_loop_count)
             return None
 
         return signal
@@ -381,12 +636,13 @@ class PlanManager:
         检测规则：
         1. 工具返回空结果但计划期望有数据 → medium
         2. 工具返回错误且步骤是关键路径 → medium
-        3. 用户明确修改目标（通过消息检测） → hard
-        4. 权限/审批被拒绝 → hard
+        3. 关键证据冲突（结果与初始假设不一致）→ medium/soft
+        4. 用户明确修改目标（通过消息检测） → hard
+        5. 权限/审批被拒绝 → hard
         """
         affected = [current_step.id] if current_step else []
 
-        # 规则 1: 空结果
+        # 规则 1: 空结果 → MEDIUM
         if not tool_result or tool_result.strip() in ("", "[]", "{}", "null"):
             return self.record_drift_signal(
                 DriftSeverity.MEDIUM,
@@ -395,7 +651,7 @@ class PlanManager:
                 affected,
             )
 
-        # 规则 2: 关键步骤失败
+        # 规则 2: 工具失败 → MEDIUM
         error_patterns = ["error:", "failed:", "not found", "denied", "unauthorized"]
         result_lower = tool_result.lower()
         if any(p in result_lower for p in error_patterns):
@@ -406,7 +662,48 @@ class PlanManager:
                 affected,
             )
 
-        # 规则 3: 审批拒绝
+        # 规则 3: 证据冲突检测 → MEDIUM / SOFT
+        # 关键证据冲突类型：
+        #   a) 发现意外文件/结构（"found 0 results"，暗示与假设不符）
+        #   b) 发现已有实现（"already exists", "already implemented"）
+        #   c) 发现预期与实际不符（"expected X, got Y", "mismatch"）
+        evidence_conflict_patterns = [
+            # 发现意外结构
+            "found 0 results",
+            "not found in",           # 依赖的文件/模块不存在
+            "does not exist",
+            # 发现已有实现（重复工作）
+            "already exists",
+            "already implemented",
+            "already has",
+            "already defined",
+            "already configured",
+            # 预期与实际不符
+            "expected",
+            "mismatch",
+            "conflicting",
+            # 非关键警告
+            "warning:",
+            "deprecated",
+        ]
+
+        if any(p in result_lower for p in evidence_conflict_patterns):
+            # 判断严重程度
+            is_critical = any(p in result_lower for p in [
+                "expected", "mismatch", "conflicting",
+                "not found in", "does not exist",
+                "already exists", "already implemented"
+            ])
+            severity = DriftSeverity.MEDIUM if is_critical else DriftSeverity.SOFT
+
+            return self.record_drift_signal(
+                severity,
+                "evidence_conflict",
+                f"Evidence conflict: tool result suggests plan assumption may be wrong: {tool_result[:200]}",
+                affected,
+            )
+
+        # 规则 4: 审批拒绝 → HARD
         if "approval denied" in result_lower:
             return self.record_drift_signal(
                 DriftSeverity.HARD,
@@ -512,6 +809,15 @@ class PlanManager:
         if not self._current_plan:
             return self.create_plan(new_steps, reason=request.trigger)
 
+        # 可观测性
+        self._emit(
+            PlanEventType.REPLANNING_REQUESTED,
+            trigger=request.trigger,
+            scope=request.scope.value,
+            affected_steps=request.affected_steps,
+            signal_strength=request.signal_strength,
+        )
+
         # 计算 plan diff
         old_step_ids = {s.id for s in self._current_plan.steps}
         new_step_ids = {s.get("id", "") for s in new_steps}
@@ -534,13 +840,30 @@ class PlanManager:
         self._last_replanning_time = time.time()
         self._replanning_requests.append(request)
 
-        return self.create_plan(
+        # 可观测性
+        self.metrics.replanning_total += 1
+        if request.scope == ReplanningScope.PARTIAL:
+            self.metrics.replanning_partial += 1
+        elif request.scope == ReplanningScope.FULL:
+            self.metrics.replanning_full += 1
+
+        new_plan = self.create_plan(
             steps=new_steps,
             reason=f"replan: {request.trigger}",
             supersedes=self._current_plan.version,
             retained_artifacts=list(set(completed_artifacts)),
             plan_diff=plan_diff,
         )
+
+        self._emit(
+            PlanEventType.REPLANNING_EXECUTED,
+            plan_version=new_plan.version,
+            supersedes=new_plan.supersedes,
+            replaced_steps=replaced,
+            retained_steps=retained,
+        )
+
+        return new_plan
 
     # ── 持久化 ──
 
@@ -612,3 +935,14 @@ class PlanManager:
             "replanning_count": len(self._replanning_requests),
             "replanning_loop_count": self._replanning_loop_count,
         }
+
+    def get_metrics(self) -> dict[str, Any]:
+        """获取完整指标快照"""
+        snap = self.metrics.snapshot()
+        snap.update(self.get_stats())
+        return snap
+
+    def get_event_timeline(self, limit: int = 50) -> list[dict[str, Any]]:
+        """获取最近事件时间线"""
+        events = self._events[-limit:]
+        return [e.to_dict() for e in events]

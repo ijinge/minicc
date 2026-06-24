@@ -848,6 +848,9 @@ class Pico:
         self.memory.set_task_summary(user_message)
         self.record({"role": "user", "content": user_message, "created_at": now()})
 
+        # ── 检测用户消息中的 Drift 信号 ──
+        self.detect_user_drift(user_message)
+
         task_state = TaskState.create(run_id=self.new_run_id(), task_id=self.new_task_id(), user_request=user_message)
         task_state.resume_status = self.resume_state.get("status", CHECKPOINT_NONE_STATUS)
         self.current_task_state = task_state

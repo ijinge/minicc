@@ -47,6 +47,11 @@ BASE_TOOL_SPECS = {
         "risky": False,
         "description": "Create or update the task plan. Each step: {id, title, description, depends_on: []}.",
     },
+    "plan_status": {
+        "schema": {},
+        "risky": False,
+        "description": "Get the current plan status, progress, and metrics.",
+    },
 }
 
 DELEGATE_TOOL_SPEC = {
@@ -64,6 +69,7 @@ TOOL_EXAMPLES = {
     "patch_file": '<tool name="patch_file" path="binary_search.py"><old_text>return -1</old_text><new_text>return mid</new_text></tool>',
     "delegate": '<tool>{"name":"delegate","args":{"task":"inspect README.md","max_steps":3}}</tool>',
     "write_plan": '<tool>{"name":"write_plan","args":{"steps":[{"id":"1","title":"Read auth.py","description":"Understand current auth implementation"},{"id":"2","title":"Add OAuth","description":"Implement GitHub OAuth login","depends_on":["1"]}]}}</tool>',
+    "plan_status": '<tool>{"name":"plan_status","args":{}}</tool>',
 }
 
 
@@ -163,6 +169,9 @@ def validate_tool(agent, name, args):
             if "id" not in step:
                 raise ValueError(f"step {i} must have an 'id'")
         return
+
+    if name == "plan_status":
+        return  # No args needed
 
 
 def tool_list_files(agent, args):
@@ -336,6 +345,37 @@ def tool_write_plan(agent, args):
         return f"Plan created (v{new_plan.version}). Steps: {len(new_plan.steps)}"
 
 
+def tool_plan_status(agent, args):
+    """获取当前计划状态和指标"""
+    if not hasattr(agent, "plan_manager") or not agent.plan_manager:
+        return "error: plan mode not enabled"
+
+    pm = agent.plan_manager
+    stats = pm.get_stats()
+    metrics = pm.metrics.snapshot()
+
+    lines = ["=== Plan Status ==="]
+    if not stats.get("plan_active"):
+        return "No active plan."
+
+    lines.append(f"Version: {stats['plan_version']}")
+    lines.append(f"Progress: {stats['completed_steps']}/{stats['total_steps']} ({stats['progress_pct']}%)")
+    lines.append(f"Completed: {stats['completed_steps']}, Failed: {stats['failed_steps']}, Pending: {stats['pending_steps']}")
+    lines.append(f"Drift signals: {stats['drift_signals_count']}, Replans: {stats['replanning_count']}")
+    lines.append("")
+    lines.append("=== Metrics ===")
+    lines.append(f"Step success rate: {metrics['step_success_rate']}%")
+    lines.append(f"Drift (hard/medium/soft): {metrics['drift_hard_count']}/{metrics['drift_medium_count']}/{metrics['drift_soft_count']}")
+    lines.append(f"Replan rate: {metrics['replan_rate']}%")
+    lines.append(f"Total execution time: {metrics['total_execution_time_ms']:.0f}ms")
+    if metrics.get("step_times"):
+        lines.append("Step durations:")
+        for sid, dur in metrics["step_times"].items():
+            lines.append(f"  {sid}: {dur:.0f}ms")
+
+    return "\n".join(lines)
+
+
 _TOOL_RUNNERS = {
     "list_files": tool_list_files,
     "read_file": tool_read_file,
@@ -344,4 +384,5 @@ _TOOL_RUNNERS = {
     "write_file": tool_write_file,
     "patch_file": tool_patch_file,
     "write_plan": tool_write_plan,
+    "plan_status": tool_plan_status,
 }
