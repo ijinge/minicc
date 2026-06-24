@@ -42,6 +42,11 @@ BASE_TOOL_SPECS = {
         "risky": True,
         "description": "Replace one exact text block in a file.",
     },
+    "write_plan": {
+        "schema": {"steps": "list[dict]"},
+        "risky": False,
+        "description": "Create or update the task plan. Each step: {id, title, description, depends_on: []}.",
+    },
 }
 
 DELEGATE_TOOL_SPEC = {
@@ -58,6 +63,7 @@ TOOL_EXAMPLES = {
     "write_file": '<tool name="write_file" path="binary_search.py"><content>def binary_search(nums, target):\n    return -1\n</content></tool>',
     "patch_file": '<tool name="patch_file" path="binary_search.py"><old_text>return -1</old_text><new_text>return mid</new_text></tool>',
     "delegate": '<tool>{"name":"delegate","args":{"task":"inspect README.md","max_steps":3}}</tool>',
+    "write_plan": '<tool>{"name":"write_plan","args":{"steps":[{"id":"1","title":"Read auth.py","description":"Understand current auth implementation"},{"id":"2","title":"Add OAuth","description":"Implement GitHub OAuth login","depends_on":["1"]}]}}</tool>',
 }
 
 
@@ -143,6 +149,19 @@ def validate_tool(agent, name, args):
         task = str(args.get("task", "")).strip()
         if not task:
             raise ValueError("task must not be empty")
+        return
+
+    if name == "write_plan":
+        steps = args.get("steps")
+        if not steps or not isinstance(steps, list):
+            raise ValueError("steps must be a non-empty list")
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict):
+                raise ValueError(f"step {i} must be a dict")
+            if "title" not in step:
+                raise ValueError(f"step {i} must have a 'title'")
+            if "id" not in step:
+                raise ValueError(f"step {i} must have an 'id'")
         return
 
 
@@ -288,6 +307,35 @@ def tool_delegate(agent, args):
     return "delegate_result:\n" + child.ask(task)
 
 
+def tool_write_plan(agent, args):
+    """创建或更新任务计划"""
+    steps = args.get("steps", [])
+    if not hasattr(agent, "plan_manager") or not agent.plan_manager:
+        return "error: plan mode not enabled"
+
+    current = agent.plan_manager._current_plan
+    if current:
+        replan_req = agent.plan_manager.should_replan()
+        if replan_req:
+            new_plan = agent.plan_manager.execute_replanning(replan_req, steps)
+            return (
+                f"Plan updated (v{new_plan.version}, supersedes v{new_plan.supersedes}).\n"
+                f"Reason: {new_plan.reason}\n"
+                f"Steps: {len(new_plan.steps)}\n"
+                f"Retained artifacts: {', '.join(new_plan.retained_artifacts) or 'none'}"
+            )
+        else:
+            new_plan = agent.plan_manager.create_plan(
+                steps,
+                reason="user_update",
+                supersedes=current.version,
+            )
+            return f"Plan updated (v{new_plan.version}). Steps: {len(new_plan.steps)}"
+    else:
+        new_plan = agent.plan_manager.create_plan(steps, reason="initial")
+        return f"Plan created (v{new_plan.version}). Steps: {len(new_plan.steps)}"
+
+
 _TOOL_RUNNERS = {
     "list_files": tool_list_files,
     "read_file": tool_read_file,
@@ -295,4 +343,5 @@ _TOOL_RUNNERS = {
     "run_shell": tool_run_shell,
     "write_file": tool_write_file,
     "patch_file": tool_patch_file,
+    "write_plan": tool_write_plan,
 }

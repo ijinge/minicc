@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import memory as memorylib
 from .context_manager import ContextManager
+from .plan import PlanManager, DriftSeverity
 from .run_store import RunStore
 from .task_state import TaskState
 from .tool_executor import ToolExecutorPool, ToolCall, ToolResult, ToolStatus
@@ -139,6 +140,9 @@ class Pico:
         # 初始化工具执行器池（支持并发执行无依赖的工具）
         self.tool_executor = ToolExecutorPool(max_workers=8, enable_parallel=True)
         self._register_tools_to_pool()
+        # 初始化 Plan 管理器（支持 Drift 检测与再规划）
+        self.plan_manager = PlanManager(workspace_root=self.root)
+        self.plan_manager.load_plan()
         self.resume_state = self.evaluate_resume_state()
         self.session_path = self.session_store.save(self.session)
         self.current_task_state = None
@@ -433,6 +437,10 @@ class Pico:
             {self.workspace.text()}
             """
         ).strip()
+        # 注入 Plan 上下文（如果有活跃计划）
+        plan_text = self.get_plan_context()
+        if plan_text:
+            text += f"\n\n{plan_text}"
         return PromptPrefix(
             text=text,
             hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
@@ -1157,6 +1165,8 @@ class Pico:
                     tool_status = "error"
                     tool_error_code = "tool_failed"
             self.update_memory_after_tool(name, args, result)
+            # Plan 模式：检测工具执行结果中的 Drift 信号
+            self._detect_and_record_drift(name, args, result)
             self._last_tool_result_metadata = {
                 "tool_status": tool_status,
                 "tool_error_code": tool_error_code,
@@ -1188,6 +1198,31 @@ class Pico:
             }
             self.record_process_note_for_tool(name, self._last_tool_result_metadata)
             return f"error: tool {name} failed: {exc}"
+
+    def _detect_and_record_drift(self, name, args, result):
+        """检测工具执行结果中的 Drift 信号并记录"""
+        if not self.plan_manager:
+            return
+        current_step = self.plan_manager.get_current_step()
+        self.plan_manager.detect_drift_from_tool_result(name, args, result, current_step)
+
+    def detect_user_drift(self, user_message):
+        """检测用户消息中的目标变更"""
+        if not self.plan_manager:
+            return
+        return self.plan_manager.detect_drift_from_user_message(user_message)
+
+    def get_plan_context(self):
+        """获取当前计划上下文（用于注入 prompt）"""
+        if not self.plan_manager or not self.plan_manager._current_plan:
+            return ""
+        return self.plan_manager.get_plan_text()
+
+    def get_plan_stats(self):
+        """获取计划执行统计"""
+        if not self.plan_manager:
+            return {}
+        return self.plan_manager.get_stats()
 
     def repeated_tool_call(self, name, args):
         # agent 很常见的一种坏循环，是在没有新信息的情况下反复发起同一调用。
