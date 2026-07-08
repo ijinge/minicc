@@ -1,6 +1,6 @@
 """命令行入口。
 
-这个模块负责把“用户怎么启动 pico”翻译成 runtime 能理解的对象：
+这个模块负责把"用户怎么启动 pico"翻译成 runtime 能理解的对象：
 解析参数、挑模型后端、构建工作区快照、恢复或新建 session，
 最后进入 one-shot 或交互式循环。
 """
@@ -12,6 +12,16 @@ import sys
 import textwrap
 
 from .config import load_project_env, provider_env
+from .console import (
+    console,
+    print_error,
+    print_header,
+    print_info,
+    print_panel,
+    print_success,
+    stream_llm_response,
+    stream_print,
+)
 from .models import AnthropicCompatibleModelClient, OllamaModelClient, OpenAICompatibleModelClient
 from .runtime import Pico, SessionStore
 from .workspace import WorkspaceContext, middle
@@ -280,26 +290,55 @@ def build_arg_parser():
     parser.add_argument("--max-new-tokens", type=int, default=512, help="Maximum model output tokens per step.")
     parser.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature sent to Ollama.")
     parser.add_argument("--top-p", type=float, default=0.9, help="Top-p sampling value sent to Ollama.")
+    parser.add_argument("--stream", action="store_true", default=True, help="Enable streaming output for LLM responses.")
+    parser.add_argument("--no-stream", dest="stream", action="store_false", help="Disable streaming output.")
+    parser.add_argument("--no-color", action="store_true", help="Disable colored output.")
     return parser
+
+
+def _print_response(response: str, use_stream: bool = True) -> None:
+    """打印响应，支持流式输出"""
+    if use_stream:
+        # 使用 Rich 流式输出，带打字机效果
+        stream_print(response, char_delay=0.003)
+    else:
+        console.print(response)
+
+
+def _run_ask(agent, prompt: str, use_stream: bool) -> None:
+    """执行 ask 并打印响应"""
+    response = agent.ask(prompt)
+    if response:
+        _print_response(response, use_stream)
 
 
 def main(argv=None):
     args = build_arg_parser().parse_args(argv)
+
+    # 禁用颜色输出
+    if args.no_color:
+        console.no_color = True
+
     agent = build_agent(args)
 
     model = getattr(agent.model_client, "model", getattr(args, "model", DEFAULT_OLLAMA_MODEL))
     host = getattr(agent.model_client, "host", getattr(agent.model_client, "base_url", getattr(args, "host", DEFAULT_OLLAMA_HOST)))
-    print(build_welcome(agent, model=model, host=host))
+
+    # 使用 Rich 面板显示欢迎信息
+    welcome_text = build_welcome(agent, model=model, host=host)
+    console.print(f"[cyan]{welcome_text}[/cyan]")
+
+    use_stream = args.stream
 
     if args.prompt:
         # one-shot 模式：只跑一次 ask，不进入 REPL 循环。
         prompt = " ".join(args.prompt).strip()
         if prompt:
-            print()
+            console.print()
             try:
-                print(agent.ask(prompt))
+                _run_ask(agent, prompt, use_stream)
             except RuntimeError as exc:
-                print(str(exc), file=sys.stderr)
+                print_error(str(exc))
                 return 1
         return 0
 
@@ -307,9 +346,9 @@ def main(argv=None):
         # 交互模式：每次读取一条用户输入，交给同一个 agent，
         # 因此 session history 和 working memory 会跨轮延续。
         try:
-            user_input = input("\npico> ").strip()
+            user_input = console.input("\n[bold cyan]pico>[/bold cyan] ").strip()
         except (EOFError, KeyboardInterrupt):
-            print("")
+            console.print()
             return 0
 
         if not user_input:
@@ -317,21 +356,26 @@ def main(argv=None):
         if user_input in {"/exit", "/quit"}:
             return 0
         if user_input == "/help":
-            print(HELP_DETAILS)
+            print_info(HELP_DETAILS)
             continue
         if user_input == "/memory":
-            print(agent.memory_text())
+            console.print(agent.memory_text())
             continue
         if user_input == "/session":
-            print(agent.session_path)
+            console.print(f"[dim]Session: {agent.session_path}[/dim]")
             continue
         if user_input == "/reset":
             agent.reset()
-            print("session reset")
+            print_success("Session reset")
+            continue
+        if user_input == "/stream":
+            use_stream = not use_stream
+            status = "enabled" if use_stream else "disabled"
+            print_info(f"Streaming output {status}")
             continue
 
-        print()
+        console.print()
         try:
-            print(agent.ask(user_input))
+            _run_ask(agent, user_input, use_stream)
         except RuntimeError as exc:
-            print(str(exc), file=sys.stderr)
+            print_error(str(exc))

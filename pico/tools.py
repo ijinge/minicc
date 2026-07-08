@@ -2,6 +2,11 @@
 
 可以把这个文件看成 agent 的能力白名单：模型能申请哪些动作、这些动作
 如何做参数校验，以及最终如何执行，都是在这里定义的。
+
+支持三种类型的工具：
+1. 内置工具（BASE_TOOL_SPECS）- 文件操作、shell 执行等
+2. MCP 工具 - 通过 MCP 服务器提供的外部工具
+3. Skill 工具 - 通过 Skill 系统提供的能力
 """
 
 import shutil
@@ -10,6 +15,24 @@ import textwrap
 from functools import partial
 
 from .workspace import IGNORED_PATH_NAMES, clip
+
+
+def _build_mcp_tools(agent):
+    try:
+        from .mcp_tools import build_mcp_tool_registry
+
+        return build_mcp_tool_registry(agent)
+    except ImportError:
+        return {}
+
+
+def _build_skill_tools(agent):
+    try:
+        from .skill_tools import build_skill_tool_registry
+
+        return build_skill_tool_registry(agent)
+    except ImportError:
+        return {}
 
 BASE_TOOL_SPECS = {
     "list_files": {
@@ -52,6 +75,21 @@ BASE_TOOL_SPECS = {
         "risky": False,
         "description": "Get the current plan status, progress, and metrics.",
     },
+    "load_skill": {
+        "schema": {"name": "str"},
+        "risky": False,
+        "description": "Load a skill's full content into the current session. The skill content will be injected into the prompt for subsequent LLM calls. Available skills: skill_*.",
+    },
+    "unload_skill": {
+        "schema": {"name": "str"},
+        "risky": False,
+        "description": "Unload a previously loaded skill from the current session.",
+    },
+    "list_skills": {
+        "schema": {},
+        "risky": False,
+        "description": "List all available skills and their descriptions.",
+    },
 }
 
 DELEGATE_TOOL_SPEC = {
@@ -84,6 +122,15 @@ def build_tool_registry(agent):
     # 就连 delegate 这个工具都不再暴露给模型。
     if agent.depth < agent.max_depth:
         tools["delegate"] = {**DELEGATE_TOOL_SPEC, "run": partial(tool_delegate, agent)}
+
+    # 集成 MCP 工具
+    mcp_tools = _build_mcp_tools(agent)
+    tools.update(mcp_tools)
+
+    # 集成 Skill 工具
+    skill_tools = _build_skill_tools(agent)
+    tools.update(skill_tools)
+
     return tools
 
 
@@ -172,6 +219,30 @@ def validate_tool(agent, name, args):
 
     if name == "plan_status":
         return  # No args needed
+
+    if name == "load_skill":
+        skill_name = str(args.get("name", "")).strip()
+        if not skill_name:
+            raise ValueError("skill name must not be empty")
+        return
+
+    if name == "unload_skill":
+        skill_name = str(args.get("name", "")).strip()
+        if not skill_name:
+            raise ValueError("skill name must not be empty")
+        return
+
+    if name == "list_skills":
+        return  # No args needed
+
+    if name.startswith("mcp_"):
+        return
+
+    if name.startswith("skill_"):
+        task = str(args.get("task", "")).strip()
+        if not task:
+            raise ValueError("task must not be empty")
+        return
 
 
 def tool_list_files(agent, args):
@@ -376,6 +447,52 @@ def tool_plan_status(agent, args):
     return "\n".join(lines)
 
 
+def tool_load_skill(agent, args):
+    skill_name = str(args.get("name", "")).strip()
+    if not hasattr(agent, "_skill_registry") or not agent._skill_registry:
+        return "error: skill registry not initialized"
+
+    content = agent._skill_registry.get_skill_content(skill_name)
+    if content is None:
+        available = list(agent._skill_registry.skills.keys())
+        return f"error: skill '{skill_name}' not found. Available skills: {', '.join(available) or 'none'}"
+
+    if not hasattr(agent, "_loaded_skills"):
+        agent._loaded_skills = {}
+    agent._loaded_skills[skill_name] = content
+    agent._refresh_prefix()
+    return f"Skill '{skill_name}' loaded successfully. Its content is now injected into the prompt."
+
+
+def tool_unload_skill(agent, args):
+    skill_name = str(args.get("name", "")).strip()
+    if not hasattr(agent, "_loaded_skills"):
+        return "error: no skills loaded"
+
+    if skill_name not in agent._loaded_skills:
+        loaded = list(agent._loaded_skills.keys())
+        return f"error: skill '{skill_name}' not loaded. Loaded skills: {', '.join(loaded) or 'none'}"
+
+    del agent._loaded_skills[skill_name]
+    agent._refresh_prefix()
+    return f"Skill '{skill_name}' unloaded successfully."
+
+
+def tool_list_skills(agent, args):
+    if not hasattr(agent, "_skill_registry") or not agent._skill_registry:
+        return "error: skill registry not initialized"
+
+    lines = ["=== Available Skills ==="]
+    for skill_name, skill_info in agent._skill_registry.skills.items():
+        loaded = " [loaded]" if hasattr(agent, "_loaded_skills") and skill_name in agent._loaded_skills else ""
+        lines.append(f"- {skill_name}{loaded}: {skill_info['description']}")
+
+    if len(lines) == 1:
+        return "No skills available."
+
+    return "\n".join(lines)
+
+
 _TOOL_RUNNERS = {
     "list_files": tool_list_files,
     "read_file": tool_read_file,
@@ -385,4 +502,7 @@ _TOOL_RUNNERS = {
     "patch_file": tool_patch_file,
     "write_plan": tool_write_plan,
     "plan_status": tool_plan_status,
+    "load_skill": tool_load_skill,
+    "unload_skill": tool_unload_skill,
+    "list_skills": tool_list_skills,
 }

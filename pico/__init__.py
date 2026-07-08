@@ -1,4 +1,5 @@
 from .cli import build_agent, build_arg_parser, build_welcome, main
+from .mcp_tools import MCPToolRegistry, get_mcp_registry
 from .models import AnthropicCompatibleModelClient, FakeModelClient, OllamaModelClient, OpenAICompatibleModelClient
 from .plan import (
     DriftSeverity,
@@ -14,6 +15,7 @@ from .plan import (
     ReplanningScope,
 )
 from .runtime import MiniAgent, Pico, SessionStore
+from .skill_tools import SkillRegistry, get_skill_registry
 from .tool_executor import AsyncToolExecutorPool, ToolCall, ToolExecutorPool, ToolResult, ToolStatus
 from .workspace import WorkspaceContext
 
@@ -23,6 +25,7 @@ __all__ = [
     "DriftSeverity",
     "DriftSignal",
     "FakeModelClient",
+    "MCPToolRegistry",
     "MiniAgent",
     "PlanEvent",
     "PlanEventType",
@@ -35,6 +38,7 @@ __all__ = [
     "ReplanningRequest",
     "ReplanningScope",
     "SessionStore",
+    "SkillRegistry",
     "ToolCall",
     "ToolExecutorPool",
     "ToolResult",
@@ -42,6 +46,8 @@ __all__ = [
     "build_agent",
     "build_arg_parser",
     "build_welcome",
+    "get_mcp_registry",
+    "get_skill_registry",
     "main",
     "OpenAICompatibleModelClient",
     "OllamaModelClient",

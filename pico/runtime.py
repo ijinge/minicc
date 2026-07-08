@@ -157,6 +157,7 @@ class Pico:
             "workspace_changed": False,
             "prefix_changed": False,
         }
+        self._loaded_skills = {}
 
     @classmethod
     def from_session(cls, model_client, workspace, session_store, session_id, **kwargs):
@@ -401,6 +402,8 @@ class Pico:
                 '<tool name="write_file" path="binary_search.py"><content>def binary_search(nums, target):\n    return -1\n</content></tool>',
                 '<tool name="patch_file" path="binary_search.py"><old_text>return -1</old_text><new_text>return mid</new_text></tool>',
                 '<tool>{"name":"run_shell","args":{"command":"uv run --with pytest python -m pytest -q","timeout":20}}</tool>',
+                '<tool>{"name":"skill_openspec_explore","args":{"task":"Explore the auth system"}}</tool>',
+                '<tool>{"name":"mcp_integrated_browser_browser_click","args":{"element":"Search button","ref":"btn-search"}}</tool>',
                 "<final>Done.</final>",
             ]
         )
@@ -441,6 +444,10 @@ class Pico:
         plan_text = self.get_plan_context()
         if plan_text:
             text += f"\n\n{plan_text}"
+        # 注入已加载的 Skill 内容
+        skill_text = self._render_loaded_skills()
+        if skill_text:
+            text += f"\n\n{skill_text}"
         return PromptPrefix(
             text=text,
             hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
@@ -475,6 +482,21 @@ class Pico:
             "prefix_changed": prefix_changed,
         }
         return dict(self._last_prefix_refresh)
+
+    def _refresh_prefix(self):
+        self.prefix_state = self.build_prefix()
+        self.prefix = self.prefix_state.text
+
+    def _render_loaded_skills(self):
+        loaded = getattr(self, "_loaded_skills", {})
+        if not loaded:
+            return ""
+
+        sections = []
+        for skill_name, content in loaded.items():
+            sections.append(f"=== Skill: {skill_name} ===\n{content}")
+
+        return "\n\n".join(sections)
 
     def memory_text(self):
         return self.memory.render_memory_text()
